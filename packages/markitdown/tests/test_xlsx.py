@@ -541,6 +541,71 @@ def test_missing_dependencies_and_legacy_xls_stay_separate(
 # Conversion regressions
 
 
+def _xlsx_bytes(build) -> bytes:
+    workbook = openpyxl.Workbook()
+    build(workbook.active)
+    stream = io.BytesIO()
+    workbook.save(stream)
+    workbook.close()
+    return stream.getvalue()
+
+
+def test_xlsx_merged_cells_repeat_row_group_labels() -> None:
+    def build(sheet) -> None:
+        sheet.title = "Expenses"
+        sheet.append(["Region", "Item", "Amount"])
+        sheet.append(["North", "Paper", 100])
+        sheet.append([None, "Ink", 50])
+        sheet.append(["South", "Tape", 80])
+        sheet.append([None, "Labels", 20])
+        sheet.merge_cells("A2:A3")
+        sheet.merge_cells("A4:A5")
+
+    markdown = (
+        MarkItDown()
+        .convert_stream(io.BytesIO(_xlsx_bytes(build)), stream_info=_INFO)
+        .markdown
+    )
+
+    assert "| North | Paper | 100 |" in markdown
+    assert "| North | Ink | 50 |" in markdown
+    assert "| South | Tape | 80 |" in markdown
+    assert "| South | Labels | 20 |" in markdown
+    assert "NaN" not in markdown
+
+
+def test_xlsx_ordinary_blank_cells_are_not_filled_from_neighbors() -> None:
+    def build(sheet) -> None:
+        sheet.append(["Region", "Item", "Amount"])
+        sheet.append(["North", "Paper", 100])
+        sheet.append([None, "Ink", 50])
+
+    markdown = (
+        MarkItDown()
+        .convert_stream(io.BytesIO(_xlsx_bytes(build)), stream_info=_INFO)
+        .markdown
+    )
+
+    assert "| North | Paper | 100 |" in markdown
+    assert "| NaN | Ink | 50 |" in markdown
+
+
+def test_xlsx_merged_cells_fill_horizontal_ranges() -> None:
+    def build(sheet) -> None:
+        sheet.append(["Region", "Item", "Amount"])
+        sheet.append(["North", "Paper", 100])
+        sheet.merge_cells("B2:C2")
+
+    markdown = (
+        MarkItDown()
+        .convert_stream(io.BytesIO(_xlsx_bytes(build)), stream_info=_INFO)
+        .markdown
+    )
+
+    assert "| North | Paper | Paper |" in markdown
+    assert "NaN" not in markdown
+
+
 def test_xlsx_legacy_show_zeroes_sheetview(tmp_path) -> None:
     from openpyxl import Workbook
 

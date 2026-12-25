@@ -1,9 +1,14 @@
 import io
+import posixpath
 import re
 import sys
 import zipfile
 from contextlib import contextmanager
 from typing import BinaryIO, Any, Iterator, Optional
+from urllib.parse import unquote
+
+from defusedxml import ElementTree as ET
+
 from ._html_converter import HtmlConverter
 from .._base_converter import DocumentConverter, DocumentConverterResult
 from .._exceptions import MissingDependencyException, MISSING_DEPENDENCY_MESSAGE
@@ -64,12 +69,129 @@ def _read_xlsx_sheets(
                 sheets = pd.read_excel(
                     repaired_stream, sheet_name=None, engine="openpyxl"
                 )
-            yield sheets, (
+            workbook_stream = (
                 repaired_stream if repaired_stream is not None else file_stream
             )
+            _fill_merged_xlsx_cells(sheets, workbook_stream)
+            yield sheets, workbook_stream
         finally:
             if repaired_stream is not None:
                 repaired_stream.close()
+
+
+def _xlsx_frame_value(frame: Any, excel_row: int, excel_col: int) -> Any:
+    """Return the pandas value for a 1-indexed Excel cell, or None if unmapped.
+
+    pandas uses the first worksheet row as column headers, so data row 0 is
+    Excel row 2. Columns stay aligned with Excel because read_excel keeps
+    leading empty columns.
+    """
+    column_index = excel_col - 1
+    if column_index < 0 or column_index >= frame.shape[1]:
+        return None
+    if excel_row == 1:
+        header = frame.columns[column_index]
+        # pandas invents "Unnamed: N" labels for blank header cells.
+        if isinstance(header, str) and header.startswith("Unnamed:"):
+            return None
+        return header
+    row_index = excel_row - 2
+    if row_index < 0 or row_index >= frame.shape[0]:
+        return None
+    return frame.iat[row_index, column_index]
+
+
+def _set_xlsx_frame_value(
+    frame: Any, excel_row: int, excel_col: int, value: Any
+) -> None:
+    column_index = excel_col - 1
+    row_index = excel_row - 2
+    if (
+        excel_row < 2
+        or column_index < 0
+        or column_index >= frame.shape[1]
+        or row_index < 0
+        or row_index >= frame.shape[0]
+    ):
+        return
+    try:
+        frame.iat[row_index, column_index] = value
+    except (TypeError, ValueError):
+        # Numeric columns reject labels from a horizontal merge; widen first.
+        frame.isetitem(column_index, frame.iloc[:, column_index].astype(object))
+        frame.iat[row_index, column_index] = value
+
+
+_XLSX_NS = {
+    "s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+    "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+}
+_XLSX_REL_ID = "{" + _XLSX_NS["r"] + "}id"
+
+
+def _xlsx_relationships(archive: Any, part: str) -> dict[str, str]:
+    directory, filename = posixpath.split(part)
+    rels = posixpath.join(directory, "_rels", filename + ".rels")
+    if rels not in archive.namelist():
+        return {}
+    root = ET.fromstring(archive.read_bytes(rels))
+    return {
+        rel.attrib["Id"]: posixpath.normpath(
+            posixpath.join(directory, unquote(rel.attrib["Target"]))
+        ).lstrip("/")
+        for rel in root
+        if rel.get("TargetMode") != "External"
+    }
+
+
+def _xlsx_merged_ranges(
+    workbook_stream: BinaryIO,
+) -> dict[str, list[tuple[int, int, int, int]]]:
+    """Read merged-cell bounds from worksheet XML without loading drawings."""
+    from openpyxl.utils.cell import range_boundaries
+
+    position = workbook_stream.tell()
+    workbook_stream.seek(0)
+    ranges: dict[str, list[tuple[int, int, int, int]]] = {}
+    try:
+        with open_archive(workbook_stream) as archive:
+            workbook_part = next(
+                iter(_xlsx_relationships(archive, "").values()), "xl/workbook.xml"
+            )
+            workbook = ET.fromstring(archive.read_bytes(workbook_part))
+            sheet_parts = _xlsx_relationships(archive, workbook_part)
+            for sheet in workbook.findall("s:sheets/s:sheet", _XLSX_NS):
+                sheet_name = sheet.attrib["name"]
+                sheet_part = sheet_parts[sheet.attrib[_XLSX_REL_ID]]
+                worksheet = ET.fromstring(archive.read_bytes(sheet_part))
+                ranges[sheet_name] = [
+                    range_boundaries(merge.attrib["ref"])
+                    for merge in worksheet.findall("s:mergeCells/s:mergeCell", _XLSX_NS)
+                    if "ref" in merge.attrib
+                ]
+    finally:
+        workbook_stream.seek(position)
+    return ranges
+
+
+def _fill_merged_xlsx_cells(sheets: dict[str, Any], workbook_stream: BinaryIO) -> None:
+    """Repeat each merged range's origin value across the Markdown table.
+
+    pandas leaves non-origin cells in a merge empty, which drops the row or
+    column grouping the workbook encoded. Ordinary blank cells stay empty.
+    Header cells are left unchanged so column names keep their pandas labels.
+    """
+    merged = _xlsx_merged_ranges(workbook_stream)
+    for sheet_name, frame in sheets.items():
+        for min_col, min_row, max_col, max_row in merged.get(sheet_name, []):
+            value = _xlsx_frame_value(frame, min_row, min_col)
+            if value is None or pd.isna(value):
+                continue
+            for excel_row in range(min_row, max_row + 1):
+                for excel_col in range(min_col, max_col + 1):
+                    if excel_row == min_row and excel_col == min_col:
+                        continue
+                    _set_xlsx_frame_value(frame, excel_row, excel_col, value)
 
 
 def _rename_show_zeroes_attribute(data: bytes) -> bytes:
