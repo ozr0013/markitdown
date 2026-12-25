@@ -1848,6 +1848,62 @@ def test_concurrent_budgets_are_independent():
 
 # Conversion regressions
 
+
+def _horizontal_gap_pdf() -> bytes:
+    """Helvetica 'hello' and 'world' separated by a 4 pt gap."""
+    content = b"BT /F1 18 Tf 10 50 Td (hello) Tj 52 0 Td (world) Tj ET"
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>",
+        f"<< /Length {len(content)} >>\nstream\n".encode() + content + b"\nendstream",
+    ]
+    output = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for number, obj in enumerate(objects, 1):
+        offsets.append(len(output))
+        output.extend(f"{number} 0 obj\n".encode() + obj + b"\nendobj\n")
+    startxref = len(output)
+    output.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode())
+    for offset in offsets[1:]:
+        output.extend(f"{offset:010d} 00000 n \n".encode())
+    output.extend(
+        f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{startxref}\n%%EOF\n".encode()
+    )
+    return bytes(output)
+
+
+def test_vertical_japanese_pdf_preserves_right_to_left_column_order() -> None:
+    pdf_path = os.path.join(TEST_FILES_DIR, "vertical_japanese_tategaki.pdf")
+    text = MarkItDown().convert(pdf_path).text_content
+    columns = [
+        "吾輩は猫である。",
+        "名前はまだ無い。",
+        "どこで生れたか頓と見当がつかぬ。",
+    ]
+
+    positions = [text.find(column) for column in columns]
+    assert all(position != -1 for position in positions), text
+    assert positions == sorted(positions)
+    # The unfixed extractor emitted the second column first, one glyph per line.
+    assert text.find("名前はまだ無い。") > text.find("吾輩は猫である。")
+    assert "名\n前\nは" not in text
+    for column in columns:
+        assert column in text
+        assert " ".join(column) not in text
+
+
+def test_horizontal_pdf_keeps_word_spacing_with_vertical_detection() -> None:
+    text = (
+        MarkItDown()
+        .convert_stream(io.BytesIO(_horizontal_gap_pdf()), file_extension=".pdf")
+        .text_content
+    )
+    assert "hello world" in text
+    assert "helloworld" not in text
+
+
 skip_remote = (
     True if os.environ.get("GITHUB_ACTIONS") else False
 )  # Don't run these tests in CI
