@@ -541,6 +541,82 @@ def test_missing_dependencies_and_legacy_xls_stay_separate(
 # Conversion regressions
 
 
+def _hidden_row_workbook(*, hidden: bool = True, filtered: bool = False) -> bytes:
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = "Published week"
+    sheet.append(["Team", "Amount"])
+    sheet.append(["North", 40])
+    sheet.append(["Sandbox draft", 900])
+    sheet.append(["South", 60])
+    if hidden:
+        sheet.row_dimensions[3].hidden = True
+    if filtered:
+        sheet.auto_filter.ref = "A1:B4"
+        sheet.auto_filter.add_filter_column(0, ["North", "South"])
+    stream = io.BytesIO()
+    workbook.save(stream)
+    workbook.close()
+    return stream.getvalue()
+
+
+def test_xlsx_hidden_rows_are_included_by_default() -> None:
+    markdown = (
+        MarkItDown()
+        .convert_stream(io.BytesIO(_hidden_row_workbook()), stream_info=_INFO)
+        .markdown
+    )
+
+    assert "| North | 40 |" in markdown
+    assert "| Sandbox draft | 900 |" in markdown
+    assert "| South | 60 |" in markdown
+
+
+def test_xlsx_skip_hidden_rows_omits_manually_hidden_rows() -> None:
+    markdown = (
+        MarkItDown()
+        .convert_stream(
+            io.BytesIO(_hidden_row_workbook()),
+            stream_info=_INFO,
+            skip_hidden_rows=True,
+        )
+        .markdown
+    )
+
+    assert "| North | 40 |" in markdown
+    assert "| South | 60 |" in markdown
+    assert "Sandbox draft" not in markdown
+    assert "900" not in markdown
+
+
+def test_xlsx_skip_hidden_rows_omits_filter_hidden_rows() -> None:
+    markdown = (
+        MarkItDown()
+        .convert_stream(
+            io.BytesIO(_hidden_row_workbook(filtered=True)),
+            stream_info=_INFO,
+            skip_hidden_rows=True,
+        )
+        .markdown
+    )
+
+    assert "| North | 40 |" in markdown
+    assert "| South | 60 |" in markdown
+    assert "Sandbox draft" not in markdown
+
+
+def test_xlsx_skip_hidden_rows_false_keeps_default_output() -> None:
+    data = _hidden_row_workbook()
+    default = MarkItDown().convert_stream(io.BytesIO(data), stream_info=_INFO).markdown
+    explicit = (
+        MarkItDown()
+        .convert_stream(io.BytesIO(data), stream_info=_INFO, skip_hidden_rows=False)
+        .markdown
+    )
+    assert explicit == default
+    assert "Sandbox draft" in default
+
+
 def test_xlsx_legacy_show_zeroes_sheetview(tmp_path) -> None:
     from openpyxl import Workbook
 

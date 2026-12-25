@@ -1,9 +1,14 @@
 import io
+import posixpath
 import re
 import sys
 import zipfile
 from contextlib import contextmanager
 from typing import BinaryIO, Any, Iterator, Optional
+from urllib.parse import unquote
+
+from defusedxml import ElementTree as ET
+
 from ._html_converter import HtmlConverter
 from .._base_converter import DocumentConverter, DocumentConverterResult
 from .._exceptions import MissingDependencyException, MISSING_DEPENDENCY_MESSAGE
@@ -70,6 +75,75 @@ def _read_xlsx_sheets(
         finally:
             if repaired_stream is not None:
                 repaired_stream.close()
+
+
+_XLSX_NS = {
+    "s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+    "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+}
+_XLSX_REL_ID = "{" + _XLSX_NS["r"] + "}id"
+_HIDDEN_ROW_FLAGS = {"1", "true", "True"}
+
+
+def _xlsx_relationships(archive: Any, part: str) -> dict[str, str]:
+    directory, filename = posixpath.split(part)
+    rels = posixpath.join(directory, "_rels", filename + ".rels")
+    if rels not in archive.namelist():
+        return {}
+    root = ET.fromstring(archive.read_bytes(rels))
+    return {
+        rel.attrib["Id"]: posixpath.normpath(
+            posixpath.join(directory, unquote(rel.attrib["Target"]))
+        ).lstrip("/")
+        for rel in root
+        if rel.get("TargetMode") != "External"
+    }
+
+
+def _xlsx_hidden_rows(workbook_stream: BinaryIO) -> dict[str, set[int]]:
+    """Return 1-indexed hidden row numbers for each worksheet.
+
+    Excel stores both manually hidden rows and rows hidden by a saved filter
+    with the row's hidden flag, so the persisted flags are enough.
+    """
+    position = workbook_stream.tell()
+    workbook_stream.seek(0)
+    hidden: dict[str, set[int]] = {}
+    try:
+        with open_archive(workbook_stream) as archive:
+            workbook_part = next(
+                iter(_xlsx_relationships(archive, "").values()), "xl/workbook.xml"
+            )
+            workbook = ET.fromstring(archive.read_bytes(workbook_part))
+            sheet_parts = _xlsx_relationships(archive, workbook_part)
+            for sheet in workbook.findall("s:sheets/s:sheet", _XLSX_NS):
+                sheet_name = sheet.attrib["name"]
+                sheet_part = sheet_parts[sheet.attrib[_XLSX_REL_ID]]
+                worksheet = ET.fromstring(archive.read_bytes(sheet_part))
+                hidden[sheet_name] = {
+                    int(row.attrib["r"])
+                    for row in worksheet.findall("s:sheetData/s:row", _XLSX_NS)
+                    if row.attrib.get("hidden") in _HIDDEN_ROW_FLAGS
+                    and "r" in row.attrib
+                }
+    finally:
+        workbook_stream.seek(position)
+    return hidden
+
+
+def _drop_hidden_xlsx_rows(sheets: dict[str, Any], workbook_stream: BinaryIO) -> None:
+    """Drop dataframe rows that correspond to hidden worksheet rows.
+
+    pandas uses the first worksheet row as headers, so dataframe row 0 is
+    Excel row 2. Hidden header rows stay in place as column names.
+    """
+    hidden = _xlsx_hidden_rows(workbook_stream)
+    for sheet_name, frame in sheets.items():
+        hidden_rows = hidden.get(sheet_name, set())
+        if not hidden_rows:
+            continue
+        keep = [index for index in range(len(frame)) if (index + 2) not in hidden_rows]
+        sheets[sheet_name] = frame.iloc[keep].reset_index(drop=True)
 
 
 def _rename_show_zeroes_attribute(data: bytes) -> bytes:
@@ -148,10 +222,13 @@ class XlsxConverter(DocumentConverter):
                 _xlsx_dependency_exc_info[2]
             )
 
+        skip_hidden_rows = bool(kwargs.pop("skip_hidden_rows", False))
         md_content = ""
         with _read_xlsx_sheets(
             file_stream, archive_limits=kwargs.pop("archive_limits", None)
         ) as (sheets, workbook_stream):
+            if skip_hidden_rows:
+                _drop_hidden_xlsx_rows(sheets, workbook_stream)
             images = None
             if type(self)._image_to_html is not XlsxConverter._image_to_html:
                 from ..converter_utils._xlsx_images import _XlsxImages
